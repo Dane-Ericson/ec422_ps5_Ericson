@@ -161,3 +161,156 @@ penalized_race("HOUST")
 #Lasso outperforms ridge by RMSE significantly regarding housing starts, with the lasso having an RMSE of 0.0761 and the lasso having an RMSE of 0.102. The ridge model was likely much better for modeling unemployment as opposed to housing starts, as housing starts are likely a much more sparse problem. Sparse problems give an advantage to the lasso, as it has the ability to implement 0 as the coefficient for irrelevant models, where the ridge cannot. Because of this, ridge shrinks all coefficients, including those on highly predictive variables, like the current months housing starts, whereas the lasso is able to keep larger coefficient on relevant variables such as current months housing starts, and drop other coefficients entirely. 
 
 
+#Part 3 
+
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+head(elec)
+
+
+ggplot(elec, aes(x = Temp, y = Peak)) +
+  geom_point(alpha = 0.4, color = "purple") + 
+  labs( title = "Peak Electricity Demand vs. Temperature",
+        x = "Max Daily Temperature (C)", y = "Peak Demand (GW)")
+
+#We can observe a u-shaped curve in our relationship between electricity demand and peak temperature with peaks at low and high temperatures, as people likely use more electricity when it is cold (heating), and hot(AC), and request less at middling temperatures as less climate control is necessary. 
+
+
+
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+
+
+#The code above evaluates 12 different combinations of tuning parameters. The combination that minimizes the RMSE has a tree depth of 2, a learning rate of 0.3, and 100 rounds. These results suggest that shallower trees are better for this problem. 
+
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)
+
+elec_accuracy(elec_fc) |>
+  knitr::kable(digits = 4)
+
+#By RMSE and MAE, the forecasts are ranked (best to worst): boosting, quadratic, random forest, linear regression, then seasonal random walk. This differs from the results we found in class where the quadratic model performed the best, meaning that forecasting peak and total consumption may be best modeled with different models.
+
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(
+    Peak = max(Demand) / 1e3,
+    Temp = max(Temperature),
+    Holiday = any(Holiday)
+  ) |>
+  mutate(
+    Day = wday(Date, label = TRUE),
+    Lag1 = lag(Peak, 1),
+    Lag7 = lag(Peak, 7),
+    TempLag1 = lag(Temp, 1)
+  ) |>
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+
+training_max <- elec |>
+  filter(Date < as.Date("2014-01-01")) |>
+  summarise(max_peak = max(Peak, na.rm = TRUE)) |>
+  pull(max_peak)
+
+training_max
+
+extreme_days <- elec_fc |>
+  filter(Actual > training_max)
+
+extreme_days |>
+  select(Date, Actual, quadratic, forest, boosting) |>
+  knitr::kable(digits = 3)
+
+#In the five days in 2014 where the peak electricity demand exceed the maximum observed in the 2012-2013 training period, the boosting and random forest models undeestimated peak demand, while the quadratic model overestimated it. This is likely due to the inability of random tree/forest models to predict output values outside the range of the training data, while the quadratic model does not have this issue. This would be important for grid operators to know, as they would likely prefer to overestimate demand in order to avoid blackouts, despite potentially higher operating costs.
+
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
+
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2)
+elec_accuracy(elec_fc2) |>
+  knitr::kable(digits = 4)
+
+elec_all_results <- bind_rows(
+  elec_accuracy(elec_fc),
+  elec_accuracy(elec_fc2)
+) |>
+  arrange(RMSE)
+
+elec_all_results |>
+  knitr::kable(digits = 4)
+
+#The quadratic model including the temperature lag outperforms all other models by both RMSE and MAE, with the boosting templag model in second. This tells us that it is often more important to construct models on better features that capture the trends of the data rather than just increasing forecast complexiy by employing fancier models. 
+
