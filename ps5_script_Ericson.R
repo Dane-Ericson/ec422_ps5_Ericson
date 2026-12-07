@@ -314,3 +314,130 @@ elec_all_results |>
 
 #The quadratic model including the temperature lag outperforms all other models by both RMSE and MAE, with the boosting templag model in second. This tells us that it is often more important to construct models on better features that capture the trends of the data rather than just increasing forecast complexiy by employing fancier models. 
 
+
+
+#Part 4
+
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+
+
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+
+
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+
+results_3 <- score(rec_fc_3) |>
+  arrange(Brier)
+
+results_12 <- score(rec_fc_12) |>
+  arrange(Brier)
+
+results_3 |>
+  knitr::kable(digits = 4)
+
+results_12 |>
+  knitr::kable(digits = 4)
+
+
+# The logit unemp model is the best at h = 3, while the logit with term spread model is best at h = 12. The logit with both predictors is the only model which beats the benchmark's Brier at both horizons. The models likley perform better at different horizons due to the term spread being more forward-looking than unemployment rate, as the term spreas serves as an indicator of future economic activity, while unemployment is more reactive to current economic activity, so the term spread will forecast better at longer horizons, while umemployment changes will forecast better at shorter horizons. 
+
+rec_raw |>
+  arrange(date) |>
+  filter(
+    date >= as.Date("1954-01-01"),
+    date <= as.Date("2024-12-01")
+  ) |>
+  summarise(
+    Rec_months = sum(USREC == 1),
+    Recessions = sum(
+      USREC == 1 & lag(USREC, default = 0) == 0
+    )
+  )
+
+#The random forest model struggles in comparison to the logit models. This is likely due to the small number of recessions in the dataset (11), making it so the random forest model (or other flexible machine learning models) has very few opportunities to learn the patterns at which recessions occur.
+
+
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+
+
+#The forecast probabilities appear to mostly rise after a recession has already begun, likely due to the lagging nature of unemployment rate changes. This would make it rather difficult for a policymaker use this model to prevent recessions, as the model would likely only indicate a recession after it has already begun. That said, the model may be more helpful to policymakers by telling them when a recession is likely to end, as the model's probabilities appear to fall before the end of recessions.
+
+
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+
+
+#The forecast is not particularly well calibrated, as the average forecast is too high between 0 and 10% (7% vs 0.4%), and above 40% (61% vs 42%), and too low between 20% and 40% (28% vs 45%). The forecast does appear to be well calibrated between 10% and 20% (13% vs 12%). 
+
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+
+# The true positive rate of 49.1% means the model correctly forecasts 49.1% of the months that are in a recession, while the 5.8% false positive rate mean that the model incorrectly forecasts 5.8% of months that are not in a recession as being in a recession. If the manufacturer wants to avoid missing recessions more than he wants to avoid false alarms, he should lower the 25% threshold, as this would increase both the true and false positive rates (miss less recessions, but also get more false alarms).
+
+
+
+
