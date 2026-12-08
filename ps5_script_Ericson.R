@@ -265,15 +265,9 @@ elec <- vic_elec |>
 max(elec$Peak[year(elec$Date) <= 2013])
 elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
 
-training_max <- elec |>
-  filter(Date < as.Date("2014-01-01")) |>
-  summarise(max_peak = max(Peak, na.rm = TRUE)) |>
-  pull(max_peak)
-
-training_max
 
 extreme_days <- elec_fc |>
-  filter(Actual > training_max)
+  filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
 
 extreme_days |>
   select(Date, Actual, quadratic, forest, boosting) |>
@@ -312,8 +306,7 @@ elec_all_results <- bind_rows(
 elec_all_results |>
   knitr::kable(digits = 4)
 
-#The quadratic model including the temperature lag outperforms all other models by both RMSE and MAE, with the boosting templag model in second. This tells us that it is often more important to construct models on better features that capture the trends of the data rather than just increasing forecast complexiy by employing fancier models. 
-
+#The new feature helps each model, lowering the quadradic model's RMSE by  .0652, and the boosting model's RMSE by .0175. The quadratic model including the temperature lag outperforms all other models by both RMSE and MAE, with the boosting templag model in second. This tells us that it is often more important to construct models on better features that capture the trends of the data rather than just increasing forecast complexiy by employing fancier models.
 
 
 #Part 4
@@ -409,11 +402,10 @@ rec_raw |>
 
 rec_fc_3 |>
   ggplot(aes(target)) +
-  geom_area(aes(y = y), fill = "grey85") +
-  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  geom_area(aes(y = y), fill = "grey") +
+  geom_line(aes(y = logit_unemp), color = "purple") +
   labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
-       x = "Month being forecast", y = "Probability") +
-  theme_minimal()
+       x = "Month being forecast", y = "Probability")
 
 
 #The forecast probabilities appear to mostly rise after a recession has already begun, likely due to the lagging nature of unemployment rate changes. This would make it rather difficult for a policymaker use this model to prevent recessions, as the model would likely only indicate a recession after it has already begun. That said, the model may be more helpful to policymakers by telling them when a recession is likely to end, as the model's probabilities appear to fall before the end of recessions.
